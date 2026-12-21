@@ -206,9 +206,9 @@ Tailscale IP에만 바인딩하고 Cloudflare에는 연결하지 않는다. 미�
 다음을 추가하고 한 번 실행한다.
 
 ```env
-API_DEV_BIND_HOST=100.86.5.67
+API_DEV_BIND_HOST=<미니PC Tailscale IP>
 API_DEV_PORT=8001
-AICC_DEV_BIND_HOST=100.86.5.67
+AICC_DEV_BIND_HOST=<미니PC Tailscale IP>
 AICC_DEV_PORT=8101
 ```
 
@@ -237,8 +237,7 @@ copy team.env.example .env.local
 Firebase 인증을 강제로 사용한다. 운영 API `8000`과 AICC `8100`의 인증 설정은 변경되지
 않는다.
 
-본사 관리자 로컬 계정은 `admin@local.test` / `1234`이다. 점주 계정은 빠른 로그인
-메뉴에서 매장을 선택하면 별도 입력 없이 로그인된다.
+본사 관리자와 점주 로컬 계정은 팀 개발용 빠른 로그인 메뉴에서 선택하면 별도 입력 없이 로그인된다.
 
 ### 팀원 Firebase 로컬 시작
 
@@ -253,7 +252,7 @@ python3 scripts/setup_firebase_adc.py
 성공하면 출력된 두 값을 로컬 `.env`에 반영한다.
 
 ```env
-FIREBASE_PROJECT_ID=project-511b6816-d61a-47ab-b67
+FIREBASE_PROJECT_ID=<Firebase 프로젝트 ID>
 FIREBASE_ADC_HOST_PATH=/home/사용자/.config/ai-s-eye/firebase-adc.json
 ```
 

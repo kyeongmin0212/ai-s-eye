@@ -21,6 +21,9 @@ logger = logging.getLogger(__name__)
 
 KST = timezone(timedelta(hours=9))
 
+# Gemini 요청 하나를 기다리는 최대 시간(밀리초). 분석 JSON은 챗봇보다 길어 넉넉히 둔다.
+GEMINI_TIMEOUT_MS = 45_000
+
 
 class InsightsUnavailableError(RuntimeError):
     """Gemini를 쓸 수 없을 때."""
@@ -116,7 +119,17 @@ def build_client() -> Any | None:
             return None
     if not settings.gemini_api_key:
         return None
-    return genai.Client(api_key=settings.gemini_api_key)
+    from google.genai import types
+
+    # agent.py와 같은 이유: 무료 한도 초과 시 SDK가 몇 시간씩 재시도하며 멈추지 않도록
+    # 재시도 없이 제한 시간 안에 실패시켜 규칙 기반 분석으로 넘어가게 한다.
+    return genai.Client(
+        api_key=settings.gemini_api_key,
+        http_options=types.HttpOptions(
+            timeout=GEMINI_TIMEOUT_MS,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
 
 
 def _summary_section(value: Any) -> dict[str, Any]:

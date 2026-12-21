@@ -137,6 +137,9 @@ def suggest_questions(question: str, limit: int = 2) -> list[str]:
 # 이 횟수를 넘으면 도구 호출을 멈춰서, 무한정 반복하며 토큰을 소진하는 것을 막는다.
 MAX_TOOL_CALLS = 5
 
+# Gemini 요청 하나를 기다리는 최대 시간(밀리초). 넘기면 키워드 방식으로 답한다.
+GEMINI_TIMEOUT_MS = 20_000
+
 
 class GeminiUnavailableError(RuntimeError):
     """Gemini를 쓸 수 없을 때. 호출한 쪽이 키워드 분기로 넘어가면 된다."""
@@ -181,7 +184,18 @@ class StoreAgent:
 
         if not settings.gemini_api_key:
             return None
-        return genai.Client(api_key=settings.gemini_api_key)
+        from google.genai import types
+
+        # 무료 한도를 넘기면 429와 함께 "N시간 뒤 다시"를 돌려준다. SDK 기본 재시도는
+        # 그 시간을 그대로 기다려 화면이 '답변을 기다리는 중'에서 멈추므로, 재시도 없이
+        # GEMINI_TIMEOUT_MS 안에 실패시켜 바로 키워드 방식으로 넘어가게 한다.
+        return genai.Client(
+            api_key=settings.gemini_api_key,
+            http_options=types.HttpOptions(
+                timeout=GEMINI_TIMEOUT_MS,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
 
     def close(self) -> None:
         self._tools.close()

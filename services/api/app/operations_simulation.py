@@ -495,7 +495,9 @@ def run_operations_comparison(
     common = {
         "store_id": request.store_id,
         "duration_minutes": request.duration_minutes,
-        "arrivals_per_hour": round(weighted_rate, 3),
+        # 시나리오 모델의 arrivals_per_hour 최솟값(1)보다 작으면 검증 오류(500)가 난다.
+        # 이 값에만 하한을 두고, 실제 수요는 도착 프로필(profile)의 원래 값으로 만든다.
+        "arrivals_per_hour": max(1.0, round(weighted_rate, 3)),
         "average_service_minutes": request.average_service_minutes,
         "service_variability": request.service_variability,
         "patience_minutes": request.patience_minutes,

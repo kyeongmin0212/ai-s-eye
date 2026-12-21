@@ -254,3 +254,151 @@ def test_agent_request_rejects_current_staff_above_maximum() -> None:
         assert "current_staff_count must not exceed max_staff_count" in str(exc)
     else:
         raise AssertionError("invalid staffing range was accepted")
+
+
+class TransientError(Exception):
+    def __init__(self, code: int) -> None:
+        super().__init__(f"{code} transient")
+        self.code = code
+
+
+class RecordingModels:
+    """모델 이름별로 정해 둔 동작(오류 또는 응답)을 순서대로 돌려준다."""
+
+    def __init__(self, plan: dict[str, list[Any]]) -> None:
+        self.plan = {model: list(steps) for model, steps in plan.items()}
+        self.calls: list[str] = []
+        self.tool_turn = 0
+
+    def generate_content(self, *, model: str, **_: Any) -> Any:
+        self.calls.append(model)
+        step = self.plan[model].pop(0) if self.plan[model] else "tools"
+        if isinstance(step, Exception):
+            raise step
+        return self._tool_turn()
+
+    def _tool_turn(self) -> Any:
+        self.tool_turn += 1
+        if self.tool_turn == 1:
+            names = ["get_store_operating_summary", "get_hourly_timeline"]
+        elif self.tool_turn == 2:
+            names = ["compare_staffing_options"]
+        else:
+            return SimpleNamespace(function_calls=[], text='{"summary":"직원 3명 권장"}')
+        calls = [SimpleNamespace(name=name, args={}) for name in names]
+        content = types.Content(
+            role="model",
+            parts=[types.Part.from_function_call(name=name, args={}) for name in names],
+        )
+        return SimpleNamespace(
+            function_calls=calls,
+            text="",
+            candidates=[SimpleNamespace(content=content)],
+        )
+
+
+class RecordingClient:
+    def __init__(self, plan: dict[str, list[Any]]) -> None:
+        self.models = RecordingModels(plan)
+
+
+def _agent_with(plan: dict[str, list[Any]], monkeypatch: Any) -> tuple[Any, RecordingClient, list[float]]:
+    from aicc import operations_agent
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(operations_agent, "_sleep", sleeps.append)
+    client = RecordingClient(plan)
+    agent = OperationsDecisionAgent(FakeStoreClient(), client)
+    agent._settings = agent._settings.model_copy(update={
+        "gemini_model": "primary",
+        "gemini_fallback_model": "backup",
+    })
+    return agent, client, sleeps
+
+
+def test_agent_retries_503_twice_then_succeeds(monkeypatch: Any) -> None:
+    agent, client, sleeps = _agent_with(
+        {"primary": [TransientError(503), TransientError(503)], "backup": []},
+        monkeypatch,
+    )
+    events = list(agent.stream(_request()))
+
+    assert client.models.calls[:3] == ["primary", "primary", "primary"]
+    assert "backup" not in client.models.calls
+    assert sleeps == [1.0, 2.0]
+    assert events[-1]["result"]["source"] == "gemini_tool_agent"
+    assert events[-1]["result"]["model"] == "primary"
+
+
+def test_agent_uses_backup_model_after_retries_fail(monkeypatch: Any) -> None:
+    agent, client, sleeps = _agent_with(
+        {"primary": [TransientError(503)] * 3, "backup": []},
+        monkeypatch,
+    )
+    events = list(agent.stream(_request()))
+
+    assert client.models.calls[:4] == ["primary", "primary", "primary", "backup"]
+    assert sleeps == [1.0, 2.0]
+    assert events[-1]["result"]["source"] == "gemini_tool_agent"
+    assert events[-1]["result"]["model"] == "backup"
+
+
+def test_agent_falls_back_to_rules_only_when_everything_fails(monkeypatch: Any) -> None:
+    agent, client, sleeps = _agent_with(
+        {"primary": [TransientError(503)] * 3, "backup": [TransientError(503)]},
+        monkeypatch,
+    )
+    events = list(agent.stream(_request()))
+
+    # 기본 모델 3번(최초 1 + 재시도 2) → 예비 모델 1번 → 규칙 기반
+    assert client.models.calls == ["primary", "primary", "primary", "backup"]
+    assert sleeps == [1.0, 2.0]
+    assert any(item["event"] == "fallback_started" for item in events)
+    assert events[-1]["result"]["source"] == "rule_fallback"
+    assert events[-1]["result"]["model"] is None
+
+
+def test_agent_retries_transient_429_but_not_daily_quota(monkeypatch: Any) -> None:
+    agent, client, _ = _agent_with(
+        {"primary": [TransientError(429)], "backup": []}, monkeypatch,
+    )
+    list(agent.stream(_request()))
+    assert client.models.calls[:2] == ["primary", "primary"]
+
+    class DailyQuota(Exception):
+        code = 429
+
+    agent, client, sleeps = _agent_with(
+        {"primary": [DailyQuota("RESOURCE_EXHAUSTED: GenerateRequestsPerDayPerProjectPerModel")]},
+        monkeypatch,
+    )
+    events = list(agent.stream(_request()))
+    assert client.models.calls == ["primary"]
+    assert sleeps == []
+    assert events[-1]["result"]["source"] == "rule_fallback"
+
+
+def test_agent_does_not_retry_non_transient_error(monkeypatch: Any) -> None:
+    agent, client, sleeps = _agent_with(
+        {"primary": [RuntimeError("bad request")]}, monkeypatch,
+    )
+    events = list(agent.stream(_request()))
+
+    assert client.models.calls == ["primary"]
+    assert sleeps == []
+    assert events[-1]["result"]["source"] == "rule_fallback"
+
+
+def test_agent_stops_retrying_when_time_budget_is_used_up(monkeypatch: Any) -> None:
+    from aicc import operations_agent
+
+    agent, client, _ = _agent_with(
+        {"primary": [TransientError(503)] * 3, "backup": []}, monkeypatch,
+    )
+    clock = iter([0.0, 0.0, 0.0] + [100.0] * 50)  # 첫 호출 직후 예산(40초)을 넘긴 것으로 처리
+    monkeypatch.setattr(operations_agent, "_monotonic", lambda: next(clock))
+
+    events = list(agent.stream(_request()))
+
+    assert client.models.calls == ["primary"]
+    assert events[-1]["result"]["source"] == "rule_fallback"

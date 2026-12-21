@@ -12,6 +12,8 @@ class Settings(BaseModel):
     cors_origins: list[str]
     gemini_api_key: str | None
     gemini_model: str
+    # 기본 모델이 503/429로 계속 실패할 때 한 번 더 시도하는 모델(비우면 사용 안 함)
+    gemini_fallback_model: str | None
     embedding_model: str
     # 임베딩 전용 API 키(무료 티어). 있으면 임베딩은 Vertex 대신 이 키로 부른다
     # (Vertex 임베딩은 분당 5회 제한이라, 챗봇 답은 Vertex·임베딩만 API 키로 분리).
@@ -55,6 +57,9 @@ def get_settings() -> Settings:
         cors_origins=cors_origins,
         gemini_api_key=os.getenv("GOOGLE_API_KEY"),
         gemini_model=os.getenv("AICC_GEMINI_MODEL", default_model),
+        gemini_fallback_model=(
+            os.getenv("AICC_GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite").strip() or None
+        ),
         embedding_model=os.getenv("AICC_EMBEDDING_MODEL", "text-multilingual-embedding-002"),
         embed_api_key=os.getenv("AICC_EMBED_API_KEY"),
         embed_api_model=os.getenv("AICC_EMBED_API_MODEL", "gemini-embedding-001"),

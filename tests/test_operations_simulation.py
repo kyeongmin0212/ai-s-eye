@@ -234,3 +234,59 @@ def test_arrival_profile_must_cover_duration() -> None:
         assert "full duration" in str(exc)
     else:
         raise AssertionError("incomplete arrival profile was accepted")
+
+
+def _compare_payload(profile: list[tuple[float, float, float]]) -> dict:
+    payload = _comparison_request().model_dump(mode="json")
+    payload["duration_minutes"] = 180
+    payload["arrival_profile"] = [
+        {"start_minute": start, "end_minute": end, "arrivals_per_hour": rate}
+        for start, end, rate in profile
+    ]
+    return payload
+
+
+def test_comparison_weighted_rate_below_one_returns_200(client: TestClient) -> None:
+    # 가중 평균 (1*60 + 0 + 0) / 180 = 0.333 → 이전에는 시나리오 검증 오류로 500
+    payload = _compare_payload([(0, 60, 1), (60, 120, 0), (120, 180, 0)])
+
+    response = client.post("/api/simulations/operations/compare", json=payload)
+
+    assert response.status_code == 200
+    assert response.json()["event_one"]["scenario"]["arrivals_per_hour"] == 1
+
+
+def test_comparison_all_zero_profile_returns_200(client: TestClient) -> None:
+    payload = _compare_payload([(0, 60, 0), (60, 120, 0), (120, 180, 0)])
+
+    response = client.post("/api/simulations/operations/compare", json=payload)
+
+    assert response.status_code == 200
+    assert response.json()["event_one"]["metrics"]["visitors"] == 0
+
+
+def test_comparison_default_profile_returns_200(client: TestClient) -> None:
+    payload = _comparison_request().model_dump(mode="json")
+    payload["arrival_profile"] = []
+
+    response = client.post("/api/simulations/operations/compare", json=payload)
+
+    assert response.status_code == 200
+
+
+def test_comparison_clamp_does_not_change_profile_demand() -> None:
+    # 하한 보정은 시나리오 값에만 적용되고, 수요는 프로필 원래 값으로 만든다.
+    low = OperationsComparisonRequest(
+        arrival_profile=[
+            OperationsArrivalProfileSegment(start_minute=0, end_minute=60, arrivals_per_hour=1),
+            OperationsArrivalProfileSegment(start_minute=60, end_minute=180, arrivals_per_hour=0),
+        ],
+    )
+    zero = OperationsComparisonRequest(
+        arrival_profile=[
+            OperationsArrivalProfileSegment(start_minute=0, end_minute=180, arrivals_per_hour=0),
+        ],
+    )
+
+    assert run_operations_comparison(zero).event_one.metrics.visitors == 0
+    assert run_operations_comparison(low).event_one.metrics.visitors <= 3

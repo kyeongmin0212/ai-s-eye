@@ -6,6 +6,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import time
 from typing import Any, Iterator
 from uuid import uuid4
 
@@ -19,7 +20,25 @@ from .franchise_insights import build_client
 logger = logging.getLogger(__name__)
 KST = timezone(timedelta(hours=9))
 MAX_AGENT_TURNS = 5
+# 모델 호출이 503·일시적 429면 1초, 2초 간격으로 최대 2번 재시도한 뒤 예비 모델을 1번 부른다.
+MODEL_RETRY_DELAYS_SECONDS = (1.0, 2.0)
+MODEL_CALL_TIMEOUT_SECONDS = 15.0  # 호출 1번의 최대 대기
+MODEL_CALL_BUDGET_SECONDS = 40.0  # 재시도·예비 모델을 합친 한 번의 모델 호출 최대 대기
+AGENT_RUN_BUDGET_SECONDS = 60.0  # 전체 분석 최대 대기(터널 100초 제한 안쪽)
+_sleep = time.sleep
+_monotonic = time.monotonic
 FALLBACK_PROFILE = [19.2, 30.0, 24.0]
+
+
+def _is_transient_model_error(exc: Exception) -> bool:
+    """재시도할 만한 일시 오류인지. 503, 그리고 일일 한도가 아닌 429만 해당한다."""
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code == 503:
+        return True
+    if code == 429:
+        text = str(exc).lower()
+        return not any(word in text for word in ("perday", "per day", "daily"))
+    return False
 
 
 class OperationsAgentRequest(BaseModel):
@@ -239,6 +258,67 @@ class OperationsDecisionAgent:
         self._model_client = model_client if model_client is not None else build_client()
         self._settings = get_settings()
 
+    def _generate_with_retry(
+        self,
+        types: Any,
+        *,
+        model: str,
+        contents: list[Any],
+        tools: list[Any],
+        run_deadline: float,
+    ) -> tuple[Any, str]:
+        """모델을 호출한다. 일시 오류면 재시도하고, 그래도 안 되면 예비 모델을 1번 부른다.
+
+        반환값은 (응답, 실제로 쓴 모델 이름). 전부 실패하면 마지막 오류를 그대로 올려
+        호출한 쪽이 규칙 기반 분석으로 전환하게 한다.
+        """
+        primary = model
+        fallback = self._settings.gemini_fallback_model
+        deadline = min(_monotonic() + MODEL_CALL_BUDGET_SECONDS, run_deadline)
+
+        def call(model: str) -> Any:
+            remaining = deadline - _monotonic()
+            if remaining <= 0:
+                raise TimeoutError("모델 호출 대기 시간을 모두 사용했습니다")
+            timeout_ms = int(min(MODEL_CALL_TIMEOUT_SECONDS, remaining) * 1000)
+            return self._model_client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    tools=tools,
+                    automatic_function_calling=types.AutomaticFunctionCallingConfig(
+                        disable=True,
+                    ),
+                    temperature=0.1,
+                    http_options=types.HttpOptions(timeout=timeout_ms),
+                ),
+            )
+
+        last_error: Exception | None = None
+        for attempt in range(len(MODEL_RETRY_DELAYS_SECONDS) + 1):
+            try:
+                return call(primary), primary
+            except Exception as exc:
+                if not _is_transient_model_error(exc):
+                    raise
+                last_error = exc
+                if attempt >= len(MODEL_RETRY_DELAYS_SECONDS):
+                    break
+                delay = MODEL_RETRY_DELAYS_SECONDS[attempt]
+                if deadline - _monotonic() <= delay:
+                    break
+                logger.warning(
+                    "%s 일시 오류, %.0f초 뒤 재시도(%d/%d): %s",
+                    primary, delay, attempt + 1, len(MODEL_RETRY_DELAYS_SECONDS), exc,
+                )
+                _sleep(delay)
+        assert last_error is not None
+        if not fallback or fallback == primary:
+            raise last_error
+        logger.warning("%s 재시도 실패, 예비 모델 %s로 1번 시도합니다", primary, fallback)
+        return call(fallback), fallback
+
     def stream(self, request: OperationsAgentRequest) -> Iterator[dict[str, Any]]:
         run_id = f"agent-{uuid4().hex[:12]}"
         sequence = 0
@@ -328,6 +408,8 @@ class OperationsDecisionAgent:
 
         source = "gemini_tool_agent"
         model_text = ""
+        used_model = self._settings.gemini_model
+        run_deadline = _monotonic() + AGENT_RUN_BUDGET_SECONDS
         try:
             if self._model_client is None:
                 raise RuntimeError("Gemini client is unavailable")
@@ -357,21 +439,17 @@ class OperationsDecisionAgent:
                 )
             ]
             for _ in range(MAX_AGENT_TURNS):
-                response = self._model_client.models.generate_content(
-                    model=self._settings.gemini_model,
+                # 한 번 예비 모델로 넘어가면 이번 분석은 계속 그 모델로 이어간다
+                response, used_model = self._generate_with_retry(
+                    types,
+                    model=used_model,
                     contents=contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_PROMPT,
-                        tools=[
-                            get_store_operating_summary,
-                            get_hourly_timeline,
-                            compare_staffing_options,
-                        ],
-                        automatic_function_calling=types.AutomaticFunctionCallingConfig(
-                            disable=True,
-                        ),
-                        temperature=0.1,
-                    ),
+                    tools=[
+                        get_store_operating_summary,
+                        get_hourly_timeline,
+                        compare_staffing_options,
+                    ],
+                    run_deadline=run_deadline,
                 )
                 calls = response.function_calls or []
                 if not calls:
@@ -450,7 +528,7 @@ class OperationsDecisionAgent:
         recommendation = _verified_recommendation(comparison)
         result = {
             "source": source,
-            "model": self._settings.gemini_model if source == "gemini_tool_agent" else None,
+            "model": used_model if source == "gemini_tool_agent" else None,
             "model_summary": model_text,
             "store_id": request.store_id,
             "period": {

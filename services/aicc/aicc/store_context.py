@@ -75,16 +75,18 @@ class SgisClient:
         if not rows:
             return None
         row = rows[0]
-        adm_cd = row.get("adm_cd")
+        # 지오코딩이 주는 adm_cd(예: 동명동 12060540)는 새 코드 체계라 startupbiz가 못 찾는다
+        # ("검색결과가 존재하지 않습니다"). startupbiz는 소지역 조회의 시도+시군구+읍면동
+        # 코드(예: 24 + 010 + 540 = 24010540)를 쓰므로 좌표로 그 코드를 먼저 만든다.
+        small = self._call(
+            "personal/findcodeinsmallarea.json",
+            accessToken=self._token,
+            x_coor=row.get("x"),
+            y_coor=row.get("y"),
+        ).get("result") or {}
+        parts = (small.get("sido_cd"), small.get("sgg_cd"), small.get("emdong_cd"))
+        adm_cd = "".join(parts) if all(parts) else row.get("adm_cd")
         if not adm_cd or adm_cd == "null":
-            small = self._call(
-                "personal/findcodeinsmallarea.json",
-                accessToken=self._token,
-                x_coor=row.get("x"),
-                y_coor=row.get("y"),
-            )
-            adm_cd = small.get("result", {}).get("emdong_cd")
-        if not adm_cd:
             return None
         ppl_list = self._call("startupbiz/pplsummary.json", accessToken=self._token, adm_cd=adm_cd).get("result") or []
         region_list = self._call("startupbiz/regiontotal.json", accessToken=self._token, adm_cd=adm_cd).get("result") or []
